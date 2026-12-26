@@ -16,7 +16,10 @@ modules = [
     "src/buffer.seen",
     "src/image.seen",
     "src/modern_features.seen",
-    "src/profiler.seen"
+    "src/profiler.seen",
+    "src/headset.seen",
+    "src/runtime_shading_rate.seen",
+    "src/runtime_stereo.seen"
 ]
 license = "Apache-2.0"
 repository = "https://github.com/SeenLang/seen-vk"

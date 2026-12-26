@@ -1,5 +1,3 @@
-import runtime.{VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_QUERY_RESULT_64_BIT, VK_QUERY_TYPE_TIMESTAMP, VK_SUCCESS, hearton_seen_vk_cmd_reset_query_pool, hearton_seen_vk_cmd_write_timestamp, hearton_seen_vk_create_query_pool, hearton_seen_vk_destroy_query_pool, hearton_seen_vk_get_query_pool_results, hearton_seen_vk_get_query_result, seen_vk_get_physical_device_timestamp_period}
-
 // GpuProfiler — package-owned wrapper over the live
 // `seen_vk::runtime` query-pool helpers.
 //
@@ -22,7 +20,7 @@ import runtime.{VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, VK_PIPELINE_STAGE_TOP_OF_P
 // TimestampScope — a named begin/end timestamp pair
 // ============================================================================
 
-pub class TimestampScope {
+class TimestampScope {
     var name: String
     var beginQuery: Int
     var endQuery: Int
@@ -61,7 +59,7 @@ pub class TimestampScope {
 // GpuProfiler — timestamp-based GPU profiler
 // ============================================================================
 
-pub class GpuProfiler {
+class GpuProfiler {
     var device: Int
     var queryPool: Int
     var maxQueries: Int
@@ -136,18 +134,21 @@ pub class GpuProfiler {
         if this.initialized == 0 {
             return
         }
-        if this.nextQuery + 1 >= this.maxQueries {
-            return
+        // With the pool full the scope is still recorded, without queries
+        // (-1), so its endScope closes it and not an earlier one by that name.
+        var beginIdx = -1
+        var endIdx = -1
+        // In a pass that draws two eyes a timestamp fills two queries.
+        let views = seen_vk_scene_views()
+        if this.nextQuery + 2 * views - 1 < this.maxQueries {
+            beginIdx = this.nextQuery
+            endIdx = beginIdx + views
+            hearton_seen_vk_cmd_write_timestamp(
+                cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                this.queryPool, beginIdx
+            )
+            this.nextQuery = this.nextQuery + 2 * views
         }
-
-        let beginIdx = this.nextQuery
-        hearton_seen_vk_cmd_write_timestamp(
-            cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-            this.queryPool, beginIdx
-        )
-
-        let endIdx = beginIdx + 1
-        this.nextQuery = this.nextQuery + 2
 
         // Reused every frame: a new object per scope would never be reclaimed.
         if this.scopeCount < this.scopes.length() {
@@ -175,20 +176,24 @@ pub class GpuProfiler {
             return
         }
 
-        // Find the scope by name
+        // The latest scope by that name: a pass recorded several times a
+        // frame (NeDO steps) opens one each time, and closing the first
+        // again would write its end query twice without a reset.
         var found = 0
-        for i in 0..this.scopeCount {
-            if found == 0 {
-                let scopeName = this.scopeNames.get(i)
-                if scopeName == name {
-                    let scope = this.scopes.get(i)
+        var i = this.scopeCount - 1
+        while i >= 0 && found == 0 {
+            let scopeName = this.scopeNames.get(i)
+            if scopeName == name {
+                let scope = this.scopes.get(i)
+                if scope.endQuery >= 0 {
                     hearton_seen_vk_cmd_write_timestamp(
                         cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                         this.queryPool, scope.endQuery
                     )
-                    found = 1
                 }
+                found = 1
             }
+            i = i - 1
         }
     }
 
@@ -197,12 +202,12 @@ pub class GpuProfiler {
         if this.initialized == 0 {
             return -1
         }
-        if this.nextQuery >= this.maxQueries {
+        if this.nextQuery + seen_vk_scene_views() > this.maxQueries {
             return -1
         }
         let idx = this.nextQuery
         hearton_seen_vk_cmd_write_timestamp(cmd, pipelineStage, this.queryPool, idx)
-        this.nextQuery = this.nextQuery + 1
+        this.nextQuery = this.nextQuery + seen_vk_scene_views()
         return idx
     }
 
@@ -231,9 +236,11 @@ pub class GpuProfiler {
         // Read back timestamps and mark scopes as valid
         for i in 0..this.scopeCount {
             ref scope = this.scopes[i]
-            scope.beginTimestamp = hearton_seen_vk_get_query_result(scope.beginQuery)
-            scope.endTimestamp = hearton_seen_vk_get_query_result(scope.endQuery)
-            scope.valid = 1
+            if scope.beginQuery >= 0 {
+                scope.beginTimestamp = hearton_seen_vk_get_query_result(scope.beginQuery)
+                scope.endTimestamp = hearton_seen_vk_get_query_result(scope.endQuery)
+                scope.valid = 1
+            }
         }
     }
 

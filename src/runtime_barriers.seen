@@ -1,14 +1,10 @@
-import ray_tracing.{VK_ACCESS_AS_READ_BIT_KHR, VK_ACCESS_AS_WRITE_BIT_KHR, VK_ACCESS_RT_HOST_WRITE_BIT, VK_ACCESS_RT_SHADER_READ_BIT, VK_ACCESS_RT_TRANSFER_WRITE_BIT, VK_MEMORY_BARRIER_DST_ACCESS_OFFSET, VK_MEMORY_BARRIER_SIZE_RT, VK_MEMORY_BARRIER_SRC_ACCESS_OFFSET, VK_PIPELINE_STAGE_AS_BUILD_BIT_KHR, VK_PIPELINE_STAGE_RT_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_RT_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_RT_HOST_BIT, VK_PIPELINE_STAGE_RT_TRANSFER_BIT, VK_ST_MEMORY_BARRIER}
-import runtime.{VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT, VK_ACCESS_INDEX_READ_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT, VK_ACCESS_MEMORY_READ_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT, VK_BUFFER_MEMORY_BARRIER_BUFFER_OFFSET, VK_BUFFER_MEMORY_BARRIER_DST_ACCESS_MASK_OFFSET, VK_BUFFER_MEMORY_BARRIER_DST_QUEUE_FAMILY_OFFSET, VK_BUFFER_MEMORY_BARRIER_OFFSET_OFFSET, VK_BUFFER_MEMORY_BARRIER_SIZE, VK_BUFFER_MEMORY_BARRIER_SIZE_OFFSET, VK_BUFFER_MEMORY_BARRIER_SRC_ACCESS_MASK_OFFSET, VK_BUFFER_MEMORY_BARRIER_SRC_QUEUE_FAMILY_OFFSET, VK_CLEAR_COLOR_VALUE_SIZE, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_MEMORY_BARRIER_DST_ACCESS_OFFSET, VK_IMAGE_MEMORY_BARRIER_DST_QUEUE_FAMILY_OFFSET, VK_IMAGE_MEMORY_BARRIER_IMAGE_OFFSET, VK_IMAGE_MEMORY_BARRIER_NEW_LAYOUT_OFFSET, VK_IMAGE_MEMORY_BARRIER_OLD_LAYOUT_OFFSET, VK_IMAGE_MEMORY_BARRIER_SIZE, VK_IMAGE_MEMORY_BARRIER_SRC_ACCESS_OFFSET, VK_IMAGE_MEMORY_BARRIER_SRC_QUEUE_FAMILY_OFFSET, VK_IMAGE_MEMORY_BARRIER_SUBRESOURCE_RANGE_OFFSET, VK_IMAGE_SUBRESOURCE_RANGE_ASPECT_MASK_OFFSET, VK_IMAGE_SUBRESOURCE_RANGE_BASE_ARRAY_LAYER_OFFSET, VK_IMAGE_SUBRESOURCE_RANGE_BASE_MIP_LEVEL_OFFSET, VK_IMAGE_SUBRESOURCE_RANGE_LAYER_COUNT_OFFSET, VK_IMAGE_SUBRESOURCE_RANGE_LEVEL_COUNT_OFFSET, VK_MEMORY_BARRIER_DST_ACCESS_MASK_OFFSET, VK_MEMORY_BARRIER_SIZE, VK_MEMORY_BARRIER_SRC_ACCESS_MASK_OFFSET, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, VK_QUEUE_FAMILY_IGNORED, VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, VK_STRUCTURE_TYPE_MEMORY_BARRIER, allocZeroedBlock, vkCmdClearColorImage}
-import seen_mem.memory.{seen_mem_alloc, seen_mem_free, seen_mem_store_f32, seen_mem_store_i32}
-
 // Barrier helpers stay separate from `seen_vk::runtime` because the Seen
 // compiler currently aborts on the raw `vkCmdPipelineBarrier` extern when the
 // lighter package smoke compiles runtime in isolation.
 
 extern fun vkCmdPipelineBarrier(commandBuffer: Int, srcStageMask: Int, dstStageMask: Int, dependencyFlags: Int, memoryBarrierCount: Int, memoryBarriers: Int, bufferBarrierCount: Int, bufferBarriers: Int, imageBarrierCount: Int, imageBarriers: Int)
 
-pub fun allocImageMemoryBarrierRange(
+fun allocImageMemoryBarrierRange(
     image: Int,
     aspectMask: Int,
     oldLayout: Int,
@@ -46,12 +42,13 @@ pub fun allocImageMemoryBarrierRange(
             levelCount
         )
         seen_mem_store_i32(subresourceRange, VK_IMAGE_SUBRESOURCE_RANGE_BASE_ARRAY_LAYER_OFFSET, 0)
-        seen_mem_store_i32(subresourceRange, VK_IMAGE_SUBRESOURCE_RANGE_LAYER_COUNT_OFFSET, 1)
+        // Every layer: a scene image has one an eye.
+        seen_mem_store_i32(subresourceRange, VK_IMAGE_SUBRESOURCE_RANGE_LAYER_COUNT_OFFSET, -1) // VK_REMAINING_ARRAY_LAYERS
         return barrier
     }
 }
 
-pub fun allocImageMemoryBarrier(image: Int, aspectMask: Int, oldLayout: Int, newLayout: Int, srcAccess: Int, dstAccess: Int) r: Int {
+fun allocImageMemoryBarrier(image: Int, aspectMask: Int, oldLayout: Int, newLayout: Int, srcAccess: Int, dstAccess: Int) r: Int {
     return allocImageMemoryBarrierRange(
         image,
         aspectMask,
@@ -64,7 +61,7 @@ pub fun allocImageMemoryBarrier(image: Int, aspectMask: Int, oldLayout: Int, new
     )
 }
 
-pub fun allocMemoryBarrier(srcAccess: Int, dstAccess: Int) r: Int {
+fun allocMemoryBarrier(srcAccess: Int, dstAccess: Int) r: Int {
     unsafe {
         let block = seen_mem_alloc(VK_MEMORY_BARRIER_SIZE)
         if block == 0 {
@@ -81,7 +78,7 @@ pub fun allocMemoryBarrier(srcAccess: Int, dstAccess: Int) r: Int {
 // Publish the resolved scene depth and its final layout transition before
 // the water metadata pass loads it. Include layout-transition writes and
 // completion of the preceding pass, beyond attachment shader operations.
-pub fun seen_vk_cmd_scene_depth_to_water_barrier(cmdBuf: Int) {
+fun seen_vk_cmd_scene_depth_to_water_barrier(cmdBuf: Int) {
     unsafe {
         let barrier = allocMemoryBarrier(VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT)
         if barrier == 0 { return }
@@ -93,7 +90,7 @@ pub fun seen_vk_cmd_scene_depth_to_water_barrier(cmdBuf: Int) {
     }
 }
 
-pub fun allocBufferMemoryBarrier(buffer: Int, offset: Int, size: Int, srcAccess: Int, dstAccess: Int) r: Int {
+fun allocBufferMemoryBarrier(buffer: Int, offset: Int, size: Int, srcAccess: Int, dstAccess: Int) r: Int {
     unsafe {
         let block = seen_mem_alloc(VK_BUFFER_MEMORY_BARRIER_SIZE)
         if block == 0 {
@@ -112,7 +109,7 @@ pub fun allocBufferMemoryBarrier(buffer: Int, offset: Int, size: Int, srcAccess:
     }
 }
 
-pub fun hearton_vk_cmd_pipeline_barrier(cmdBuf: Int, srcStage: Int, dstStage: Int) {
+fun hearton_vk_cmd_pipeline_barrier(cmdBuf: Int, srcStage: Int, dstStage: Int) {
     unsafe {
         var srcAccess = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT
         var dstAccess = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT
@@ -140,7 +137,7 @@ pub fun hearton_vk_cmd_pipeline_barrier(cmdBuf: Int, srcStage: Int, dstStage: In
     }
 }
 
-pub fun hearton_vk_cmd_buffer_barrier(cmdBuf: Int, buffer: Int, offset: Int, size: Int, srcStage: Int, dstStage: Int, srcAccess: Int, dstAccess: Int) {
+fun hearton_vk_cmd_buffer_barrier(cmdBuf: Int, buffer: Int, offset: Int, size: Int, srcStage: Int, dstStage: Int, srcAccess: Int, dstAccess: Int) {
     unsafe {
         let barrier = allocBufferMemoryBarrier(buffer, offset, size, srcAccess, dstAccess)
         if barrier == 0 {
@@ -152,7 +149,7 @@ pub fun hearton_vk_cmd_buffer_barrier(cmdBuf: Int, buffer: Int, offset: Int, siz
     }
 }
 
-pub fun hearton_vk_cmd_storage_buffer_to_indirect_barrier(cmdBuf: Int, buffer: Int, offset: Int, size: Int) {
+fun hearton_vk_cmd_storage_buffer_to_indirect_barrier(cmdBuf: Int, buffer: Int, offset: Int, size: Int) {
     hearton_vk_cmd_buffer_barrier(
         cmdBuf,
         buffer,
@@ -165,7 +162,7 @@ pub fun hearton_vk_cmd_storage_buffer_to_indirect_barrier(cmdBuf: Int, buffer: I
     )
 }
 
-pub fun hearton_vk_cmd_storage_buffer_to_vertex_input_barrier(cmdBuf: Int, buffer: Int, offset: Int, size: Int) {
+fun hearton_vk_cmd_storage_buffer_to_vertex_input_barrier(cmdBuf: Int, buffer: Int, offset: Int, size: Int) {
     hearton_vk_cmd_buffer_barrier(
         cmdBuf,
         buffer,
@@ -178,7 +175,7 @@ pub fun hearton_vk_cmd_storage_buffer_to_vertex_input_barrier(cmdBuf: Int, buffe
     )
 }
 
-pub fun hearton_vk_cmd_image_barrier(cmd: Int, image: Int, oldLayout: Int, newLayout: Int, srcStage: Int, dstStage: Int, srcAccess: Int, dstAccess: Int) {
+fun hearton_vk_cmd_image_barrier(cmd: Int, image: Int, oldLayout: Int, newLayout: Int, srcStage: Int, dstStage: Int, srcAccess: Int, dstAccess: Int) {
     unsafe {
         let barrier = allocImageMemoryBarrier(image, VK_IMAGE_ASPECT_COLOR_BIT, oldLayout, newLayout, srcAccess, dstAccess)
         if barrier == 0 {
@@ -189,7 +186,7 @@ pub fun hearton_vk_cmd_image_barrier(cmd: Int, image: Int, oldLayout: Int, newLa
     }
 }
 
-pub fun hearton_vk_cmd_image_barrier_range(
+fun hearton_vk_cmd_image_barrier_range(
     cmd: Int,
     image: Int,
     oldLayout: Int,
@@ -231,7 +228,7 @@ pub fun hearton_vk_cmd_image_barrier_range(
     }
 }
 
-pub fun hearton_vk_cmd_depth_image_barrier(cmd: Int, image: Int, oldL: Int, newL: Int, srcS: Int, dstS: Int, srcA: Int, dstA: Int) {
+fun hearton_vk_cmd_depth_image_barrier(cmd: Int, image: Int, oldL: Int, newL: Int, srcS: Int, dstS: Int, srcA: Int, dstA: Int) {
     unsafe {
         let barrier = allocImageMemoryBarrier(image, VK_IMAGE_ASPECT_DEPTH_BIT, oldL, newL, srcA, dstA)
         if barrier == 0 {
@@ -242,7 +239,7 @@ pub fun hearton_vk_cmd_depth_image_barrier(cmd: Int, image: Int, oldL: Int, newL
     }
 }
 
-pub fun hearton_vk_cmd_prepare_fallback_atlas(cmd: Int, image: Int, initialized: Int) {
+fun hearton_vk_cmd_prepare_fallback_atlas(cmd: Int, image: Int, initialized: Int) {
     unsafe {
         var oldLayout = VK_IMAGE_LAYOUT_UNDEFINED
         var srcStage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
@@ -299,7 +296,7 @@ pub fun hearton_vk_cmd_prepare_fallback_atlas(cmd: Int, image: Int, initialized:
     }
 }
 
-pub fun hearton_vk_cmd_clear_deferred_target(cmd: Int, image: Int, initialized: Int) {
+fun hearton_vk_cmd_clear_deferred_target(cmd: Int, image: Int, initialized: Int) {
     unsafe {
         var oldLayout = VK_IMAGE_LAYOUT_UNDEFINED
         var srcStage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
@@ -358,7 +355,7 @@ pub fun hearton_vk_cmd_clear_deferred_target(cmd: Int, image: Int, initialized: 
 
 // ---- Acceleration-structure barriers (constants in ray_tracing.seen) ---------
 
-pub fun seen_vk_rt_cmd_memory_barrier(cmdBuf: Int, srcStage: Int, srcAccess: Int, dstStage: Int, dstAccess: Int) {
+fun seen_vk_rt_cmd_memory_barrier(cmdBuf: Int, srcStage: Int, srcAccess: Int, dstStage: Int, dstAccess: Int) {
     if cmdBuf == 0 { return }
     unsafe {
         let barrier = allocZeroedBlock(VK_MEMORY_BARRIER_SIZE_RT)
@@ -372,7 +369,7 @@ pub fun seen_vk_rt_cmd_memory_barrier(cmdBuf: Int, srcStage: Int, srcAccess: Int
 }
 
 // Host-written or transferred geometry -> BLAS build input.
-pub fun seen_vk_rt_cmd_inputs_to_build_barrier(cmdBuf: Int) {
+fun seen_vk_rt_cmd_inputs_to_build_barrier(cmdBuf: Int) {
     seen_vk_rt_cmd_memory_barrier(
         cmdBuf,
         VK_PIPELINE_STAGE_RT_HOST_BIT | VK_PIPELINE_STAGE_RT_TRANSFER_BIT,
@@ -383,7 +380,7 @@ pub fun seen_vk_rt_cmd_inputs_to_build_barrier(cmdBuf: Int) {
 }
 
 // BLAS builds -> TLAS build.
-pub fun seen_vk_rt_cmd_build_to_build_barrier(cmdBuf: Int) {
+fun seen_vk_rt_cmd_build_to_build_barrier(cmdBuf: Int) {
     seen_vk_rt_cmd_memory_barrier(
         cmdBuf,
         VK_PIPELINE_STAGE_AS_BUILD_BIT_KHR,
@@ -394,7 +391,7 @@ pub fun seen_vk_rt_cmd_build_to_build_barrier(cmdBuf: Int) {
 }
 
 // TLAS build -> ray queries in compute and fragment shaders.
-pub fun seen_vk_rt_cmd_build_to_trace_barrier(cmdBuf: Int) {
+fun seen_vk_rt_cmd_build_to_trace_barrier(cmdBuf: Int) {
     seen_vk_rt_cmd_memory_barrier(
         cmdBuf,
         VK_PIPELINE_STAGE_AS_BUILD_BIT_KHR,

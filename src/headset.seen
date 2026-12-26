@@ -1,0 +1,660 @@
+// A headset through OpenXR (phase 8). The loader is opened at run time, so
+// the engine neither links nor needs it: without one, or without a headset,
+// every call here says so and the window goes on alone. Structure sizes,
+// offsets and type numbers are those of openxr.h 1.0 on LP64.
+
+extern fun SDL_LoadObject(path: Int) r: Int
+extern fun SDL_LoadFunction(library: Int, name: Int) r: Int
+extern fun SDL_Vulkan_GetVkGetInstanceProcAddr() r: Int
+
+// Every argument of every call used is an integer or a pointer, and every
+// result an XrResult, 0 or above when it worked.
+type SeenXr1 = (Int) -> Int32
+type SeenXr2 = (Int, Int) -> Int32
+type SeenXr3 = (Int, Int, Int) -> Int32
+type SeenXr4 = (Int, Int, Int, Int) -> Int32
+type SeenXr6 = (Int, Int, Int, Int, Int, Int) -> Int32
+
+let SEEN_XR_COLOR_FORMAT_BGRA = 50 // VK_FORMAT_B8G8R8A8_SRGB
+let SEEN_XR_COLOR_FORMAT_RGBA = 43 // VK_FORMAT_R8G8B8A8_SRGB
+let SEEN_XR_VIEW_SIZE = 64
+
+var g_seen_xr_library: Int = 0
+var g_seen_xr_instance: Int = 0
+var g_seen_xr_system: Int = 0
+var g_seen_xr_session: Int = 0
+var g_seen_xr_eye_width: Int = 0
+var g_seen_xr_eye_height: Int = 0
+// Spaces: from where the head was at the start, and from the floor (or 0).
+var g_seen_xr_local: Int = 0
+var g_seen_xr_floor: Int = 0
+var g_seen_xr_swapchain: Int = 0
+var g_seen_xr_format: Int = 0
+var g_seen_xr_pass: Int = 0
+// A view and a framebuffer for each eye of each image, left then right.
+var g_seen_xr_image_views: Array<Int> = Array<Int>()
+var g_seen_xr_framebuffers: Array<Int> = Array<Int>()
+var g_seen_xr_running: Bool = false
+var g_seen_xr_lost: Bool = false
+// Between the begin and end of a frame.
+var g_seen_xr_in_frame: Bool = false
+var g_seen_xr_time: Int = 0
+var g_seen_xr_space: Int = 0
+var g_seen_xr_image: Int = -1
+var g_seen_xr_drawn: Bool = false
+// The two XrViews as the runtime gave them, to hand back with the pictures.
+var g_seen_xr_views: Int = 0
+var g_seen_xr_note: String = ""
+
+// Why there is no headset, or what it is.
+fun seen_xr_note() r: String { return g_seen_xr_note }
+fun seen_xr_started() r: Bool { return g_seen_xr_instance != 0 }
+fun seen_xr_ready() r: Bool { return g_seen_xr_session != 0 }
+// True while the headset sets the pace.
+fun seen_xr_running() r: Bool { return g_seen_xr_running }
+// Pixels of an eye's picture; 0 without a headset.
+fun seen_xr_eye_width() r: Int { return g_seen_xr_eye_width }
+fun seen_xr_eye_height() r: Int { return g_seen_xr_eye_height }
+fun seen_xr_pass() r: Int { return g_seen_xr_pass }
+
+// Seen takes a function value with its lowest bit set for a closure, so a C
+// function at an odd address cannot be called. Compilers align functions
+// unless they are told to save space; one that is not counts as missing.
+fun seen_xr_callable(at: Int) r: Int {
+    if at % 2 != 0 { return 0 }
+    return at
+}
+
+fun seen_xr_function(name: String) r: Int {
+    if g_seen_xr_library == 0 { return 0 }
+    unsafe { return seen_xr_callable(SDL_LoadFunction(g_seen_xr_library, name.toCString() as Int)) }
+}
+
+// An extension's function, which the loader does not export.
+fun seen_xr_extension_function(name: String) r: Int {
+    let ask = seen_xr_function("xrGetInstanceProcAddr")
+    if ask == 0 || g_seen_xr_instance == 0 { return 0 }
+    unsafe {
+        var out = Array<Int>()
+        out.push(0)
+        let call = transmute<SeenXr3>(ask)
+        let status = call(g_seen_xr_instance, name.toCString() as Int, out.dataPtr()) as Int
+        if status < 0 { return 0 }
+        return seen_xr_callable(out.get(0))
+    }
+}
+
+// Calls by name; -1000 when the runtime has no such function.
+fun seen_xr_call1(name: String, a: Int) r: Int {
+    let at = seen_xr_function(name)
+    if at == 0 { return -1000 }
+    unsafe {
+        let call = transmute<SeenXr1>(at)
+        return call(a) as Int
+    }
+}
+
+fun seen_xr_call2(name: String, a: Int, b: Int) r: Int {
+    let at = seen_xr_function(name)
+    if at == 0 { return -1000 }
+    unsafe {
+        let call = transmute<SeenXr2>(at)
+        return call(a, b) as Int
+    }
+}
+
+fun seen_xr_call3(name: String, a: Int, b: Int, c: Int) r: Int {
+    let at = seen_xr_function(name)
+    if at == 0 { return -1000 }
+    unsafe {
+        let call = transmute<SeenXr3>(at)
+        return call(a, b, c) as Int
+    }
+}
+
+fun seen_xr_call4(name: String, a: Int, b: Int, c: Int, d: Int) r: Int {
+    let at = seen_xr_function(name)
+    if at == 0 { return -1000 }
+    unsafe {
+        let call = transmute<SeenXr4>(at)
+        return call(a, b, c, d) as Int
+    }
+}
+
+fun seen_xr_call6(name: String, a: Int, b: Int, c: Int, d: Int, e: Int, f: Int) r: Int {
+    let at = seen_xr_function(name)
+    if at == 0 { return -1000 }
+    unsafe {
+        let call = transmute<SeenXr6>(at)
+        return call(a, b, c, d, e, f) as Int
+    }
+}
+
+// A zeroed structure of `size` bytes of OpenXR's type `kind`, or 0.
+fun seen_xr_struct(size: Int, kind: Int) r: Int {
+    unsafe {
+        let block = allocZeroedBlock(size)
+        if block != 0 { seen_mem_store_i32(block, 0, kind) }
+        return block
+    }
+}
+
+unsafe fun seen_xr_store_text(at: Int, text: String, room: Int) {
+    let from = text.toCString() as Int
+    var i = 0
+    while i < room - 1 {
+        let c = ptr_deref_i8(from + i) as Int
+        if c == 0 {
+            seen_memcpy_bytes(at, from, i)
+            return
+        }
+        i = i + 1
+    }
+    seen_memcpy_bytes(at, from, room - 1)
+}
+
+fun seen_xr_give_up(why: String) r: Bool {
+    g_seen_xr_note = why
+    seen_xr_stop()
+    return false
+}
+
+// Before Vulkan's instance. False, with a note, when there is no headset.
+fun seen_xr_start(appName: String) r: Bool {
+    if g_seen_xr_instance != 0 { return true }
+    unsafe {
+        g_seen_xr_library = SDL_LoadObject("libopenxr_loader.so.1".toCString() as Int)
+        if g_seen_xr_library == 0 { return seen_xr_give_up("no OpenXR loader") }
+        // XrInstanceCreateInfo, its one extension name after it.
+        let info = seen_xr_struct(328 + 8, 3)
+        if info == 0 { return seen_xr_give_up("out of memory") }
+        seen_xr_store_text(info + 24, appName, 128)
+        seen_mem_store_i32(info, 24 + 128, 1)
+        seen_xr_store_text(info + 24 + 132, "HeartOn", 128)
+        seen_mem_store_i32(info, 24 + 260, 1)
+        ptr_store(info + 24 + 264, 281474976710656) // 1.0.0
+        seen_mem_store_i32(info, 312, 1)
+        ptr_store(info + 328, "XR_KHR_vulkan_enable2".toCString() as Int)
+        ptr_store(info + 320, info + 328)
+        var out = Array<Int>()
+        out.push(0)
+        let made = seen_xr_call2("xrCreateInstance", info, out.dataPtr())
+        seen_mem_free(info)
+        if made < 0 { return seen_xr_give_up("no OpenXR runtime (" + made.toString() + ")") }
+        g_seen_xr_instance = out.get(0)
+
+        let ask = seen_xr_struct(24, 4)
+        if ask == 0 { return seen_xr_give_up("out of memory") }
+        seen_mem_store_i32(ask, 16, 1) // a head-mounted display
+        out.set(0, 0)
+        let found = seen_xr_call3("xrGetSystem", g_seen_xr_instance, ask, out.dataPtr())
+        seen_mem_free(ask)
+        if found < 0 { return seen_xr_give_up("no headset (" + found.toString() + ")") }
+        g_seen_xr_system = out.get(0)
+
+        // The runtime insists on being asked what Vulkan it needs.
+        let needs = seen_xr_struct(32, 1000025002)
+        let asked = seen_xr_extension_function("xrGetVulkanGraphicsRequirements2KHR")
+        if needs == 0 || asked == 0 { return seen_xr_give_up("the runtime has no Vulkan") }
+        let callNeeds = transmute<SeenXr3>(asked)
+        let told = callNeeds(g_seen_xr_instance, g_seen_xr_system, needs) as Int
+        seen_mem_free(needs)
+        if told < 0 { return seen_xr_give_up("the runtime has no Vulkan (" + told.toString() + ")") }
+
+        let views = allocZeroedBlock(2 * 40)
+        if views == 0 { return seen_xr_give_up("out of memory") }
+        seen_mem_store_i32(views, 0, 41)
+        seen_mem_store_i32(views, 40, 41)
+        out.set(0, 0)
+        let sized = seen_xr_call6("xrEnumerateViewConfigurationViews", g_seen_xr_instance, g_seen_xr_system, 2, 2, out.dataPtr(), views)
+        let wide = seen_mem_load_i32(views, 16)
+        let tall = seen_mem_load_i32(views, 24)
+        seen_mem_free(views)
+        if sized < 0 || wide <= 0 || tall <= 0 { return seen_xr_give_up("the headset is not for two eyes (" + sized.toString() + ")") }
+        g_seen_xr_eye_width = wide
+        g_seen_xr_eye_height = tall
+        g_seen_xr_note = "headset, " + wide.toString() + "x" + tall.toString() + " an eye"
+        return true
+    }
+}
+
+// Vulkan's instance and device, made by way of the runtime so it can add
+// what it needs. VkResult, or -3 when the runtime itself refused.
+fun seen_xr_create_vk_instance(createInfo: Int, output: Int) r: Int {
+    let at = seen_xr_extension_function("xrCreateVulkanInstanceKHR")
+    let info = seen_xr_struct(56, 1000090000)
+    if at == 0 || info == 0 { return -3 }
+    unsafe {
+        ptr_store(info + 16, g_seen_xr_system)
+        ptr_store(info + 32, SDL_Vulkan_GetVkGetInstanceProcAddr())
+        ptr_store(info + 40, createInfo)
+        let result = allocZeroedBlock(8)
+        let call = transmute<SeenXr4>(at)
+        let status = call(g_seen_xr_instance, info, output, result) as Int
+        let vulkan = seen_mem_load_i32(result, 0)
+        seen_mem_free(result)
+        seen_mem_free(info)
+        if status < 0 { return -3 }
+        return vulkan
+    }
+}
+
+fun seen_xr_create_vk_device(physicalDevice: Int, createInfo: Int, output: Int) r: Int {
+    let at = seen_xr_extension_function("xrCreateVulkanDeviceKHR")
+    let info = seen_xr_struct(64, 1000090001)
+    if at == 0 || info == 0 { return -3 }
+    unsafe {
+        ptr_store(info + 16, g_seen_xr_system)
+        ptr_store(info + 32, SDL_Vulkan_GetVkGetInstanceProcAddr())
+        ptr_store(info + 40, physicalDevice)
+        ptr_store(info + 48, createInfo)
+        let result = allocZeroedBlock(8)
+        let call = transmute<SeenXr4>(at)
+        let status = call(g_seen_xr_instance, info, output, result) as Int
+        let vulkan = seen_mem_load_i32(result, 0)
+        seen_mem_free(result)
+        seen_mem_free(info)
+        if status < 0 { return -3 }
+        return vulkan
+    }
+}
+
+// The GPU the headset hangs on, or 0.
+fun seen_xr_physical_device(vkInstance: Int) r: Int {
+    let at = seen_xr_extension_function("xrGetVulkanGraphicsDevice2KHR")
+    let info = seen_xr_struct(32, 1000090003)
+    if at == 0 || info == 0 { return 0 }
+    unsafe {
+        ptr_store(info + 16, g_seen_xr_system)
+        ptr_store(info + 24, vkInstance)
+        var out = Array<Int>()
+        out.push(0)
+        let call = transmute<SeenXr3>(at)
+        let status = call(g_seen_xr_instance, info, out.dataPtr()) as Int
+        seen_mem_free(info)
+        if status < 0 { return 0 }
+        return out.get(0)
+    }
+}
+
+fun seen_xr_make_space(kind: Int) r: Int {
+    let info = seen_xr_struct(48, 37)
+    if info == 0 { return 0 }
+    unsafe {
+        seen_mem_store_i32(info, 16, kind)
+        seen_mem_store_f32(info, 20 + 12, 1.0) // no turn
+        var out = Array<Int>()
+        out.push(0)
+        let status = seen_xr_call3("xrCreateReferenceSpace", g_seen_xr_session, info, out.dataPtr())
+        seen_mem_free(info)
+        if status < 0 { return 0 }
+        return out.get(0)
+    }
+}
+
+// An 8-bit sRGB format the runtime takes, the one it likes better first.
+fun seen_xr_pick_format() r: Int {
+    unsafe {
+        let count = allocZeroedBlock(8)
+        let list = allocZeroedBlock(128 * 8)
+        if count == 0 || list == 0 { return 0 }
+        let status = seen_xr_call4("xrEnumerateSwapchainFormats", g_seen_xr_session, 128, count, list)
+        let number = seen_mem_load_i32(count, 0)
+        var picked = 0
+        var i = 0
+        while i < number && i < 128 && status >= 0 {
+            let format = ptr_deref_i64(list + i * 8)
+            if picked == 0 && (format == SEEN_XR_COLOR_FORMAT_BGRA || format == SEEN_XR_COLOR_FORMAT_RGBA) { picked = format }
+            i = i + 1
+        }
+        seen_mem_free(list)
+        seen_mem_free(count)
+        return picked
+    }
+}
+
+// Colour alone, cleared, left as the runtime wants it.
+fun seen_xr_create_pass(device: Int, format: Int) r: Int {
+    unsafe {
+        // Create info, attachment, reference, subpass, dependency.
+        let block = allocZeroedBlock(64 + 40 + 8 + 72 + 32)
+        if block == 0 { return 0 }
+        let color = block + 64
+        let reference = color + 40
+        let subpass = reference + 8
+        let dependency = subpass + 72
+        seen_mem_store_i32(color, VK_ATTACHMENT_DESCRIPTION_FORMAT_OFFSET, format)
+        seen_mem_store_i32(color, VK_ATTACHMENT_DESCRIPTION_SAMPLES_OFFSET, VK_SAMPLE_COUNT_1_BIT)
+        seen_mem_store_i32(color, VK_ATTACHMENT_DESCRIPTION_LOAD_OP_OFFSET, VK_ATTACHMENT_LOAD_OP_CLEAR)
+        seen_mem_store_i32(color, VK_ATTACHMENT_DESCRIPTION_STORE_OP_OFFSET, VK_ATTACHMENT_STORE_OP_STORE)
+        seen_mem_store_i32(color, VK_ATTACHMENT_DESCRIPTION_STENCIL_LOAD_OP_OFFSET, VK_ATTACHMENT_LOAD_OP_DONT_CARE)
+        seen_mem_store_i32(color, VK_ATTACHMENT_DESCRIPTION_STENCIL_STORE_OP_OFFSET, VK_ATTACHMENT_STORE_OP_DONT_CARE)
+        seen_mem_store_i32(color, VK_ATTACHMENT_DESCRIPTION_INITIAL_LAYOUT_OFFSET, VK_IMAGE_LAYOUT_UNDEFINED)
+        seen_mem_store_i32(color, VK_ATTACHMENT_DESCRIPTION_FINAL_LAYOUT_OFFSET, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+        seen_mem_store_i32(reference, VK_ATTACHMENT_REFERENCE_ATTACHMENT_OFFSET, 0)
+        seen_mem_store_i32(reference, VK_ATTACHMENT_REFERENCE_LAYOUT_OFFSET, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+        seen_mem_store_i32(subpass, VK_SUBPASS_DESCRIPTION_PIPELINE_BIND_POINT_OFFSET, VK_PIPELINE_BIND_POINT_GRAPHICS)
+        seen_mem_store_i32(subpass, VK_SUBPASS_DESCRIPTION_COLOR_ATTACHMENT_COUNT_OFFSET, 1)
+        ptr_store(subpass + VK_SUBPASS_DESCRIPTION_COLOR_ATTACHMENTS_OFFSET, reference)
+        seen_mem_store_i32(dependency, VK_SUBPASS_DEPENDENCY_SRC_SUBPASS_OFFSET, VK_SUBPASS_EXTERNAL)
+        seen_mem_store_i32(dependency, VK_SUBPASS_DEPENDENCY_DST_SUBPASS_OFFSET, 0)
+        seen_mem_store_i32(dependency, VK_SUBPASS_DEPENDENCY_SRC_STAGE_MASK_OFFSET, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT)
+        seen_mem_store_i32(dependency, VK_SUBPASS_DEPENDENCY_DST_STAGE_MASK_OFFSET, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT)
+        seen_mem_store_i32(dependency, VK_SUBPASS_DEPENDENCY_DST_ACCESS_MASK_OFFSET, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT)
+        seen_mem_store_i32(block, 0, VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO)
+        seen_mem_store_i32(block, VK_RENDER_PASS_CREATE_INFO_ATTACHMENT_COUNT_OFFSET, 1)
+        ptr_store(block + VK_RENDER_PASS_CREATE_INFO_ATTACHMENTS_OFFSET, color)
+        seen_mem_store_i32(block, VK_RENDER_PASS_CREATE_INFO_SUBPASS_COUNT_OFFSET, 1)
+        ptr_store(block + VK_RENDER_PASS_CREATE_INFO_SUBPASSES_OFFSET, subpass)
+        seen_mem_store_i32(block, VK_RENDER_PASS_CREATE_INFO_DEPENDENCY_COUNT_OFFSET, 1)
+        ptr_store(block + VK_RENDER_PASS_CREATE_INFO_DEPENDENCIES_OFFSET, dependency)
+        var out = Array<Int>()
+        out.push(0)
+        let status = (vkCreateRenderPass(device, block, 0, out.dataPtr()) as Int)
+        seen_mem_free(block)
+        if status != VK_SUCCESS { return 0 }
+        return out.get(0)
+    }
+}
+
+// Once the device is there: the session, its spaces and its pictures.
+fun seen_xr_open(vkInstance: Int, physicalDevice: Int, device: Int, queueFamily: Int) r: Bool {
+    if g_seen_xr_instance == 0 { return false }
+    unsafe {
+        let binding = seen_xr_struct(48, 1000025000)
+        let info = seen_xr_struct(32, 8)
+        if binding == 0 || info == 0 { return seen_xr_give_up("out of memory") }
+        ptr_store(binding + 16, vkInstance)
+        ptr_store(binding + 24, physicalDevice)
+        ptr_store(binding + 32, device)
+        seen_mem_store_i32(binding, 40, queueFamily)
+        seen_mem_store_i32(binding, 44, 0)
+        ptr_store(info + 8, binding)
+        ptr_store(info + 24, g_seen_xr_system)
+        var out = Array<Int>()
+        out.push(0)
+        let made = seen_xr_call3("xrCreateSession", g_seen_xr_instance, info, out.dataPtr())
+        seen_mem_free(info)
+        seen_mem_free(binding)
+        if made < 0 { return seen_xr_give_up("the headset's session failed (" + made.toString() + ")") }
+        g_seen_xr_session = out.get(0)
+        g_seen_xr_local = seen_xr_make_space(2)
+        g_seen_xr_floor = seen_xr_make_space(3)
+        if g_seen_xr_local == 0 { return seen_xr_give_up("the headset has no space") }
+        g_seen_xr_format = seen_xr_pick_format()
+        if g_seen_xr_format == 0 { return seen_xr_give_up("the headset takes no sRGB picture") }
+
+        let chain = seen_xr_struct(64, 9)
+        if chain == 0 { return seen_xr_give_up("out of memory") }
+        ptr_store(chain + 24, 1) // drawn into as a colour attachment
+        ptr_store(chain + 32, g_seen_xr_format)
+        seen_mem_store_i32(chain, 40, 1)
+        seen_mem_store_i32(chain, 44, g_seen_xr_eye_width)
+        seen_mem_store_i32(chain, 48, g_seen_xr_eye_height)
+        seen_mem_store_i32(chain, 52, 1)
+        seen_mem_store_i32(chain, 56, 2)
+        seen_mem_store_i32(chain, 60, 1)
+        out.set(0, 0)
+        let chained = seen_xr_call3("xrCreateSwapchain", g_seen_xr_session, chain, out.dataPtr())
+        seen_mem_free(chain)
+        if chained < 0 { return seen_xr_give_up("the headset's pictures failed (" + chained.toString() + ")") }
+        g_seen_xr_swapchain = out.get(0)
+        g_seen_xr_pass = seen_xr_create_pass(device, g_seen_xr_format)
+        if g_seen_xr_pass == 0 { return seen_xr_give_up("the headset's pass failed") }
+        g_seen_xr_views = allocZeroedBlock(2 * SEEN_XR_VIEW_SIZE)
+        if g_seen_xr_views == 0 || not seen_xr_open_images(device) { return seen_xr_give_up("the headset's pictures failed") }
+        return true
+    }
+}
+
+fun seen_xr_open_images(device: Int) r: Bool {
+    unsafe {
+        let count = allocZeroedBlock(8)
+        if count == 0 { return false }
+        let counted = seen_xr_call4("xrEnumerateSwapchainImages", g_seen_xr_swapchain, 0, count, 0)
+        let number = seen_mem_load_i32(count, 0)
+        if counted < 0 || number <= 0 || number > 16 {
+            seen_mem_free(count)
+            return false
+        }
+        let images = allocZeroedBlock(number * 24)
+        if images == 0 {
+            seen_mem_free(count)
+            return false
+        }
+        var i = 0
+        while i < number {
+            seen_mem_store_i32(images, i * 24, 1000025001)
+            i = i + 1
+        }
+        let listed = seen_xr_call4("xrEnumerateSwapchainImages", g_seen_xr_swapchain, number, count, images)
+        var ok = listed >= 0
+        i = 0
+        while i < number * 2 && ok {
+            let image = ptr_deref_i64(images + i / 2 * 24 + 16)
+            let view = seen_vk_create_layer_view(device, image, g_seen_xr_format, VK_IMAGE_ASPECT_COLOR_BIT, i % 2, 1)
+            var framebuffer = 0
+            if view != 0 {
+                var attachments = Array<Int>()
+                attachments.push(view)
+                let info = allocFramebufferCreateInfo(g_seen_xr_pass, attachments.dataPtr(), 1, g_seen_xr_eye_width, g_seen_xr_eye_height)
+                if info != 0 {
+                    var out = Array<Int>()
+                    out.push(0)
+                    if (vkCreateFramebuffer(device, info, 0, out.dataPtr()) as Int) == VK_SUCCESS { framebuffer = out.get(0) }
+                    seen_mem_free(info)
+                }
+            }
+            g_seen_xr_image_views.push(view)
+            g_seen_xr_framebuffers.push(framebuffer)
+            if framebuffer == 0 { ok = false }
+            i = i + 1
+        }
+        seen_mem_free(images)
+        seen_mem_free(count)
+        return ok
+    }
+}
+
+// What the runtime has to say: when to start and stop.
+fun seen_xr_poll() {
+    if g_seen_xr_session == 0 { return }
+    unsafe {
+        let event = allocZeroedBlock(4016)
+        if event == 0 { return }
+        var more = true
+        while more {
+            seen_mem_store_i32(event, 0, 16)
+            ptr_store(event + 8, 0)
+            let status = seen_xr_call2("xrPollEvent", g_seen_xr_instance, event)
+            more = status == 0
+            if more {
+                let kind = seen_mem_load_i32(event, 0)
+                if kind == 17 { g_seen_xr_lost = true }
+                if kind == 18 {
+                    let state = seen_mem_load_i32(event, 24)
+                    if state == 2 { // ready
+                        let info = seen_xr_struct(24, 10)
+                        if info != 0 {
+                            seen_mem_store_i32(info, 16, 2)
+                            g_seen_xr_running = seen_xr_call2("xrBeginSession", g_seen_xr_session, info) >= 0
+                            seen_mem_free(info)
+                        }
+                    }
+                    if state == 6 { // stopping
+                        let _ = seen_xr_call1("xrEndSession", g_seen_xr_session)
+                        g_seen_xr_running = false
+                    }
+                    if state == 7 || state == 8 { g_seen_xr_lost = true }
+                }
+            }
+        }
+        seen_mem_free(event)
+        if g_seen_xr_lost { g_seen_xr_running = false }
+    }
+}
+
+// Waits for the headset's next frame. True when it wants to be drawn, with
+// the eyes known. Whatever it says, seen_xr_frame_end must follow.
+fun seen_xr_frame_begin(fromFloor: Bool) r: Bool {
+    seen_xr_poll()
+    if not g_seen_xr_running { return false }
+    if g_seen_xr_in_frame { seen_xr_frame_end() }
+    unsafe {
+        let state = seen_xr_struct(40, 44)
+        if state == 0 { return false }
+        let waited = seen_xr_call3("xrWaitFrame", g_seen_xr_session, 0, state)
+        g_seen_xr_time = ptr_deref_i64(state + 16)
+        let wanted = seen_mem_load_i32(state, 32) != 0
+        seen_mem_free(state)
+        if waited < 0 { return false }
+        if seen_xr_call2("xrBeginFrame", g_seen_xr_session, 0) < 0 { return false }
+        g_seen_xr_in_frame = true
+        g_seen_xr_image = -1
+        g_seen_xr_drawn = false
+        if not wanted { return false }
+        g_seen_xr_space = g_seen_xr_local
+        if fromFloor && g_seen_xr_floor != 0 { g_seen_xr_space = g_seen_xr_floor }
+        return seen_xr_locate()
+    }
+}
+
+// Where the eyes will be when the frame is seen.
+fun seen_xr_locate() r: Bool {
+    unsafe {
+        let info = seen_xr_struct(40, 6)
+        let state = seen_xr_struct(24, 11)
+        let count = allocZeroedBlock(8)
+        if info == 0 || state == 0 || count == 0 { return false }
+        seen_mem_store_i32(info, 16, 2)
+        ptr_store(info + 24, g_seen_xr_time)
+        ptr_store(info + 32, g_seen_xr_space)
+        seen_mem_store_i32(g_seen_xr_views, 0, 7)
+        seen_mem_store_i32(g_seen_xr_views, SEEN_XR_VIEW_SIZE, 7)
+        let status = seen_xr_call6("xrLocateViews", g_seen_xr_session, info, state, 2, count, g_seen_xr_views)
+        // Both the turn and the place.
+        let known = (seen_mem_load_i32(state, 16) & 3) == 3 && seen_mem_load_i32(count, 0) == 2
+        seen_mem_free(count)
+        seen_mem_free(state)
+        seen_mem_free(info)
+        return status >= 0 && known
+    }
+}
+
+// Of eye `e` this frame: 0 to 3 its quaternion (x, y, z, w), 4 to 6 its
+// place in metres, 7 to 10 the angles of its left, right, up and down sides.
+fun seen_xr_view(e: Int, k: Int) r: Float {
+    if g_seen_xr_views == 0 || e < 0 || e > 1 || k < 0 || k > 10 { return 0.0 }
+    unsafe { return seen_mem_load_f32(g_seen_xr_views, e * SEEN_XR_VIEW_SIZE + 16 + 4 * k) as Float }
+}
+
+// The picture to draw eye `e` into this frame, or 0. The pictures must be
+// on the queue before seen_xr_frame_end.
+fun seen_xr_framebuffer(e: Int) r: Int {
+    if not g_seen_xr_in_frame { return 0 }
+    if g_seen_xr_image < 0 {
+        unsafe {
+            let index = allocZeroedBlock(8)
+            let wait = seen_xr_struct(24, 56)
+            if index == 0 || wait == 0 { return 0 }
+            let got = seen_xr_call3("xrAcquireSwapchainImage", g_seen_xr_swapchain, 0, index)
+            if got >= 0 {
+                g_seen_xr_image = seen_mem_load_i32(index, 0)
+                ptr_store(wait + 16, 9223372036854775807) // as long as it takes
+                let waited = seen_xr_call2("xrWaitSwapchainImage", g_seen_xr_swapchain, wait)
+                g_seen_xr_drawn = waited == 0
+            }
+            seen_mem_free(wait)
+            seen_mem_free(index)
+        }
+    }
+    let at = g_seen_xr_image * 2 + e
+    if not g_seen_xr_drawn || at < 0 || at >= g_seen_xr_framebuffers.length() { return 0 }
+    return g_seen_xr_framebuffers.get(at)
+}
+
+// Hands the frame to the headset: with its pictures when they were drawn,
+// empty when not.
+fun seen_xr_frame_end() {
+    if not g_seen_xr_in_frame { return }
+    g_seen_xr_in_frame = false
+    unsafe {
+        if g_seen_xr_image >= 0 { let _ = seen_xr_call2("xrReleaseSwapchainImage", g_seen_xr_swapchain, 0) }
+        // XrFrameEndInfo, a pointer to its one layer, the layer, two views.
+        let block = seen_xr_struct(40 + 8 + 48 + 2 * 96, 12)
+        if block == 0 { return }
+        let layer = block + 48
+        let views = layer + 48
+        ptr_store(block + 16, g_seen_xr_time)
+        seen_mem_store_i32(block, 24, 1)
+        if g_seen_xr_drawn {
+            seen_mem_store_i32(block, 28, 1)
+            ptr_store(block + 32, block + 40)
+            ptr_store(block + 40, layer)
+            seen_mem_store_i32(layer, 0, 35)
+            ptr_store(layer + 24, g_seen_xr_space)
+            seen_mem_store_i32(layer, 32, 2)
+            ptr_store(layer + 40, views)
+            var e = 0
+            while e < 2 {
+                let view = views + e * 96
+                seen_mem_store_i32(view, 0, 48)
+                // Its pose and sides, as they were given.
+                var k = 0
+                while k < 11 {
+                    seen_mem_store_i32(view, 16 + 4 * k, seen_mem_load_i32(g_seen_xr_views, e * SEEN_XR_VIEW_SIZE + 16 + 4 * k))
+                    k = k + 1
+                }
+                ptr_store(view + 64, g_seen_xr_swapchain)
+                seen_mem_store_i32(view, 80, g_seen_xr_eye_width)
+                seen_mem_store_i32(view, 84, g_seen_xr_eye_height)
+                seen_mem_store_i32(view, 88, e)
+                e = e + 1
+            }
+        }
+        let status = seen_xr_call2("xrEndFrame", g_seen_xr_session, block)
+        if status < 0 { g_seen_xr_note = "the headset refused a frame (" + status.toString() + ")" }
+        seen_mem_free(block)
+    }
+    g_seen_xr_image = -1
+    g_seen_xr_drawn = false
+}
+
+// With the device idle, and before it goes.
+fun seen_xr_close(device: Int) {
+    if g_seen_xr_in_frame { seen_xr_frame_end() }
+    unsafe {
+        var i = 0
+        while i < g_seen_xr_framebuffers.length() {
+            let framebuffer = g_seen_xr_framebuffers.get(i)
+            let view = g_seen_xr_image_views.get(i)
+            if framebuffer != 0 { vkDestroyFramebuffer(device, framebuffer, 0) }
+            if view != 0 { vkDestroyImageView(device, view, 0) }
+            i = i + 1
+        }
+        if g_seen_xr_pass != 0 { vkDestroyRenderPass(device, g_seen_xr_pass, 0) }
+    }
+    g_seen_xr_framebuffers = Array<Int>()
+    g_seen_xr_image_views = Array<Int>()
+    g_seen_xr_pass = 0
+    seen_xr_stop()
+}
+
+fun seen_xr_stop() {
+    if g_seen_xr_swapchain != 0 { let _ = seen_xr_call1("xrDestroySwapchain", g_seen_xr_swapchain) }
+    if g_seen_xr_local != 0 { let _ = seen_xr_call1("xrDestroySpace", g_seen_xr_local) }
+    if g_seen_xr_floor != 0 { let _ = seen_xr_call1("xrDestroySpace", g_seen_xr_floor) }
+    if g_seen_xr_session != 0 { let _ = seen_xr_call1("xrDestroySession", g_seen_xr_session) }
+    if g_seen_xr_instance != 0 { let _ = seen_xr_call1("xrDestroyInstance", g_seen_xr_instance) }
+    unsafe { if g_seen_xr_views != 0 { seen_mem_free(g_seen_xr_views) } }
+    g_seen_xr_views = 0
+    g_seen_xr_swapchain = 0
+    g_seen_xr_local = 0
+    g_seen_xr_floor = 0
+    g_seen_xr_session = 0
+    g_seen_xr_system = 0
+    g_seen_xr_instance = 0
+    g_seen_xr_eye_width = 0
+    g_seen_xr_eye_height = 0
+    g_seen_xr_running = false
+}

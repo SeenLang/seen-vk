@@ -1,0 +1,196 @@
+// Foveated shading (phase 8): a small picture that says how finely each tile
+// of the scene is shaded, one colour for 1, 4 or 16 pixels
+// (VK_KHR_fragment_shading_rate). Structure sizes and offsets follow the
+// Vulkan LP64 ABI. With several samples a pixel the GPU limits the coarsest.
+
+let SEEN_VK_RATE_FORMAT = 13 // VK_FORMAT_R8_UINT
+let SEEN_VK_RATE_LAYOUT = 1000164003 // FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR
+
+var g_seen_vk_rate_requested: Bool = false
+// Pixels a tile is wide and high; 0 when the device has no such thing or
+// nobody asked.
+var g_seen_vk_rate_tile: Int = 0
+var g_seen_vk_rate_pipeline_state: Int = 0
+// The scene's picture of rates.
+var g_seen_vk_rate_image: OffscreenTargetRecord = OffscreenTargetRecord.empty()
+var g_seen_vk_rate_view: Int = 0
+var g_seen_vk_rate_width: Int = 0
+var g_seen_vk_rate_height: Int = 0
+var g_seen_vk_rate_written: Bool = false
+
+// Before the device is made.
+fun seen_vk_rate_request(wanted: Bool) { g_seen_vk_rate_requested = wanted }
+
+fun seen_vk_rate_tile() r: Int { return g_seen_vk_rate_tile }
+
+fun seen_vk_rate_device_has_extension(physicalDevice: Int) r: Bool {
+    unsafe {
+        let count = seen_mem_alloc(4)
+        if count == 0 { return false }
+        seen_mem_store_i32(count, 0, 0)
+        let first = (vkEnumerateDeviceExtensionProperties(physicalDevice, 0, count, 0) as Int)
+        let number = seen_mem_load_i32(count, 0)
+        if first != VK_SUCCESS || number <= 0 {
+            seen_mem_free(count)
+            return false
+        }
+        let list = allocZeroedBlock(number * 260)
+        if list == 0 {
+            seen_mem_free(count)
+            return false
+        }
+        let second = (vkEnumerateDeviceExtensionProperties(physicalDevice, 0, count, list) as Int)
+        let wanted = "VK_KHR_fragment_shading_rate".toCString() as Int
+        var found = false
+        var i = 0
+        while i < number && second == VK_SUCCESS {
+            if seen_vk_rt_cstr_equal(list + i * 260, wanted) == 1 { found = true }
+            i = i + 1
+        }
+        seen_mem_free(list)
+        seen_mem_free(count)
+        return found
+    }
+}
+
+// While the device is being made: the features to chain before `next`, or 0
+// when it goes without. The caller frees them, and adds the extension.
+fun seen_vk_rate_begin(physicalDevice: Int, next: Int) r: Int {
+    g_seen_vk_rate_tile = 0
+    if not g_seen_vk_rate_requested || not seen_vk_rate_device_has_extension(physicalDevice) { return 0 }
+    unsafe {
+        let features2 = allocZeroedBlock(240)
+        let features = allocZeroedBlock(32)
+        let properties2 = allocZeroedBlock(840)
+        let properties = allocZeroedBlock(96)
+        if features2 == 0 || features == 0 || properties2 == 0 || properties == 0 { return 0 }
+        seen_mem_store_i32(features2, 0, 1000059000)
+        ptr_store(features2 + VK_STRUCT_PNEXT_OFFSET, features)
+        seen_mem_store_i32(features, 0, 1000226003)
+        vkGetPhysicalDeviceFeatures2(physicalDevice, features2)
+        seen_mem_store_i32(properties2, 0, 1000059001)
+        ptr_store(properties2 + VK_STRUCT_PNEXT_OFFSET, properties)
+        seen_mem_store_i32(properties, 0, 1000226002)
+        vkGetPhysicalDeviceProperties2(physicalDevice, properties2)
+        let can = seen_mem_load_i32(features, 16) != 0 && seen_mem_load_i32(features, 24) != 0
+        let least = seen_mem_load_i32(properties, 16)
+        let most = seen_mem_load_i32(properties, 24)
+        let layered = seen_mem_load_i32(properties, 40) != 0
+        seen_mem_free(features2)
+        seen_mem_free(properties2)
+        seen_mem_free(properties)
+        if not can || most <= 0 || (seen_vk_scene_views() > 1 && not layered) {
+            seen_mem_free(features)
+            return 0
+        }
+        var tile = 16
+        if tile > most { tile = most }
+        if tile < least { tile = least }
+        g_seen_vk_rate_tile = tile
+        // Only what is used.
+        seen_mem_store_i32(features, 16, 1)
+        seen_mem_store_i32(features, 20, 0)
+        seen_mem_store_i32(features, 24, 1)
+        ptr_store(features + VK_STRUCT_PNEXT_OFFSET, next)
+        return features
+    }
+}
+
+// `count` extension names with the shading rate's after them.
+fun seen_vk_rate_extension_names(names: Int, count: Int) r: Int {
+    unsafe {
+        let block = allocZeroedBlock((count + 1) * 8)
+        if block == 0 { return 0 }
+        var i = 0
+        while i < count {
+            ptr_store(block + i * 8, ptr_deref_i64(names + i * 8))
+            i = i + 1
+        }
+        ptr_store(block + count * 8, "VK_KHR_fragment_shading_rate".toCString() as Int)
+        return block
+    }
+}
+
+// What each pipeline is told: take the picture's rate. 0 with none. Kept.
+fun seen_vk_rate_pipeline_next() r: Int {
+    if g_seen_vk_rate_tile == 0 { return 0 }
+    if g_seen_vk_rate_pipeline_state != 0 { return g_seen_vk_rate_pipeline_state }
+    unsafe {
+        let block = allocZeroedBlock(32)
+        if block == 0 { return 0 }
+        seen_mem_store_i32(block, 0, 1000226001)
+        seen_mem_store_i32(block, 16, 1)
+        seen_mem_store_i32(block, 20, 1)
+        seen_mem_store_i32(block, 24, 0) // KEEP the pipeline's over the primitive's
+        seen_mem_store_i32(block, 28, 1) // REPLACE it with the picture's
+        g_seen_vk_rate_pipeline_state = block
+        return block
+    }
+}
+
+// The scene pass's picture of rates, made with its other targets.
+fun seen_vk_rate_make_image(device: Int, physicalDevice: Int, width: Int, height: Int) r: Int {
+    seen_vk_rate_free_image(device)
+    let tile = g_seen_vk_rate_tile
+    if tile == 0 { return 0 }
+    let wide = (width + tile - 1) / tile
+    let tall = (height + tile - 1) / tile
+    seen_vk_scene_images_begin()
+    let made = createImageWithViewAndSampler(device, physicalDevice, wide, tall, SEEN_VK_RATE_FORMAT, 256 | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT, 0)
+    seen_vk_scene_images_end()
+    if made.active == 0 { return 0 }
+    let view = seen_vk_create_layer_view(device, made.image, SEEN_VK_RATE_FORMAT, VK_IMAGE_ASPECT_COLOR_BIT, 0, seen_vk_scene_views())
+    g_seen_vk_rate_image = made
+    g_seen_vk_rate_view = view
+    g_seen_vk_rate_width = wide
+    g_seen_vk_rate_height = tall
+    g_seen_vk_rate_written = false
+    return view
+}
+
+fun seen_vk_rate_free_image(device: Int) {
+    let view = g_seen_vk_rate_view
+    let image = g_seen_vk_rate_image.image
+    let memory = g_seen_vk_rate_image.memory
+    let layerView = g_seen_vk_rate_image.view
+    let sampler = g_seen_vk_rate_image.sampler
+    unsafe {
+        if view != 0 { vkDestroyImageView(device, view, 0) }
+        if sampler != 0 { vkDestroySampler(device, sampler, 0) }
+        if layerView != 0 { vkDestroyImageView(device, layerView, 0) }
+        if image != 0 { vkDestroyImage(device, image, 0) }
+        if memory != 0 { vkFreeMemory(device, memory, 0) }
+    }
+    g_seen_vk_rate_image = OffscreenTargetRecord.empty()
+    g_seen_vk_rate_view = 0
+    g_seen_vk_rate_width = 0
+    g_seen_vk_rate_height = 0
+    g_seen_vk_rate_written = false
+}
+
+fun seen_vk_rate_width() r: Int { return g_seen_vk_rate_width }
+fun seen_vk_rate_height() r: Int { return g_seen_vk_rate_height }
+// False until the first write after the picture was made, which must come
+// before the scene pass.
+fun seen_vk_rate_written() r: Bool { return g_seen_vk_rate_written }
+
+// Records the copy of a byte a tile, layer after layer, from `buffer`.
+fun seen_vk_rate_cmd_write(cmdBuf: Int, buffer: Int) {
+    let image = g_seen_vk_rate_image.image
+    if cmdBuf == 0 || buffer == 0 || image == 0 { return }
+    var from = VK_IMAGE_LAYOUT_UNDEFINED
+    if g_seen_vk_rate_written { from = SEEN_VK_RATE_LAYOUT }
+    let stage = 4194304 // FRAGMENT_SHADING_RATE_ATTACHMENT
+    let access = 8388608 // FRAGMENT_SHADING_RATE_ATTACHMENT_READ
+    hearton_vk_cmd_image_barrier(cmdBuf, image, from, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, stage, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, VK_ACCESS_TRANSFER_WRITE_BIT)
+    unsafe {
+        let region = allocBufferImageCopyRegion(g_seen_vk_rate_width, g_seen_vk_rate_height)
+        if region != 0 {
+            seen_mem_store_i32(region + VK_BUFFER_IMAGE_COPY_IMAGE_SUBRESOURCE_OFFSET, VK_IMAGE_SUBRESOURCE_LAYERS_LAYER_COUNT_OFFSET, seen_vk_scene_views())
+            vkCmdCopyBufferToImage(cmdBuf, buffer, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, region)
+            seen_mem_free(region)
+        }
+    }
+    hearton_vk_cmd_image_barrier(cmdBuf, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, SEEN_VK_RATE_LAYOUT, VK_PIPELINE_STAGE_TRANSFER_BIT, stage, VK_ACCESS_TRANSFER_WRITE_BIT, access)
+    g_seen_vk_rate_written = true
+}
