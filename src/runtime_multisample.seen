@@ -1,3 +1,4 @@
+import seen_mem.memory.{seen_mem_free, seen_mem_load_i32, seen_mem_store_i32}
 // Scene-only multisampling. Resolved color/depth retain the existing sampled
 // interfaces used by water, atmosphere and postprocessing. Vulkan 1.2 supplies
 // RenderPass2 and SAMPLE_ZERO depth resolve without optional device features.

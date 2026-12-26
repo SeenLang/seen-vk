@@ -1,3 +1,4 @@
+import seen_mem.memory.{seen_mem_alloc, seen_mem_free, seen_mem_load_i32, seen_mem_store_i32}
 // Foveated shading (phase 8): a small picture that says how finely each tile
 // of the scene is shaded, one colour for 1, 4 or 16 pixels
 // (VK_KHR_fragment_shading_rate). Structure sizes and offsets follow the

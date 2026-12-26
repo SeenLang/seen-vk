@@ -1,3 +1,4 @@
+import seen_mem.memory.{seen_mem_alloc, seen_mem_free, seen_mem_store_f32, seen_mem_store_i32}
 // Barrier helpers stay separate from `seen_vk::runtime` because the Seen
 // compiler currently aborts on the raw `vkCmdPipelineBarrier` extern when the
 // lighter package smoke compiles runtime in isolation.

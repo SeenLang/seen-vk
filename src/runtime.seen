@@ -1,3 +1,5 @@
+import seen_mem.error.{seen_error_set}
+import seen_mem.memory.{MemView, memViewAt, memViewNull, seen_mem_alloc, seen_mem_free, seen_mem_load_f32, seen_mem_load_i32, seen_mem_store_f32, seen_mem_store_i32}
 // Engine-facing Vulkan ABI surface for HeartOn.
 // This keeps Vulkan declarations package-owned in `seen_vk` until callers
 // are migrated onto higher-level `seen_vk/src/*` abstractions.

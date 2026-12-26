@@ -1,3 +1,4 @@
+import seen_mem.memory.{seen_mem_free, seen_mem_store_i32}
 // Two eyes drawn at once (phase 8): the scene's images get a layer an eye,
 // and its render passes draw every triangle into both (multiview, core since
 // Vulkan 1.1). Structure sizes and offsets follow the Vulkan LP64 ABI.
